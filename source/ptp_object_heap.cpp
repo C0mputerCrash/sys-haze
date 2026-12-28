@@ -19,8 +19,8 @@ namespace haze {
 
     namespace {
 
-        /* Allow 30MiB for use by libnx. */
-        static constexpr size_t LibnxReservedMemorySize = 0x40000;
+        /* 512 KiB object heap (doubled from 256 KiB; easily fits inside 2 MiB heap alongside 2x 512 KiB overlapped slots). */
+        static constexpr size_t LibnxReservedMemorySize = 0x80000;
 
     }
 

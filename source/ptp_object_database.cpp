@@ -77,6 +77,7 @@ namespace haze {
         object->m_is_dir    = false;
         object->m_visited   = false;
         object->m_seen      = false;
+        object->m_has_meta  = false;
 
         /* Set output. */
         *out_object = object;

@@ -48,6 +48,7 @@ namespace haze {
         const size_t idx = (m_pending_event_head + m_pending_event_count) % MaxPendingEvents;
         m_pending_events[idx] = { static_cast<u16>(code), handle };
         m_pending_event_count++;
+        m_poll_found_changes = true;
 
         this->SendNextEvent();
         return true;
@@ -94,8 +95,8 @@ namespace haze {
     }
 
     s64 PtpResponder::GetIdleTimeoutNs() {
-        /* Nothing to watch without a session. */
-        if (!m_session_open) {
+        /* Nothing to watch without a session or when USB is not configured. */
+        if (!m_session_open || !m_usb_server.IsConfigured()) {
             return -1;
         }
 
@@ -107,12 +108,26 @@ namespace haze {
     }
 
     void PtpResponder::OnIdleTimeout() {
-        m_next_poll_tick = armGetSystemTick() + armNsToTicks(PollIntervalNs);
+        if (!m_usb_server.IsConfigured()) {
+            m_next_poll_tick = armGetSystemTick() + armNsToTicks(PollIntervalMaxNs);
+            return;
+        }
 
         /* Retry delivery in case a previous post failed. */
         this->SendNextEvent();
 
+        m_poll_found_changes = false;
         this->PollForChanges();
+
+        /* Adaptive backoff: stay at 1s while changes occur, ease off to 5s when idle
+         * to reduce continuous SD card IPC overhead on Core 3 during gameplay. */
+        if (m_poll_found_changes || m_poll_cursor != 0) {
+            m_poll_interval_ns = PollIntervalNs;
+        } else {
+            m_poll_interval_ns = std::min<s64>(m_poll_interval_ns * 2, PollIntervalMaxNs);
+        }
+
+        m_next_poll_tick = armGetSystemTick() + armNsToTicks(m_poll_interval_ns);
     }
 
     void PtpResponder::PollForChanges() {
@@ -193,10 +208,12 @@ namespace haze {
                     if (auto * const child = m_object_database.GetObjectByName(path); child != nullptr) {
                         /* Known object: check whether it changed. */
                         child->m_seen = true;
-                        if (child->GetParentId() == dir_id && (child->m_is_dir != is_dir || child->m_size != size)) {
-                            if (this->QueueEvent(PtpEventCode_ObjectInfoChanged, child->GetObjectId())) {
-                                child->m_is_dir = is_dir;
-                                child->m_size   = size;
+                        if (child->GetParentId() == dir_id && (!child->m_has_meta || child->m_is_dir != is_dir || child->m_size != size)) {
+                            const bool changed = child->m_has_meta && (child->m_is_dir != is_dir || child->m_size != size);
+                            if (!changed || this->QueueEvent(PtpEventCode_ObjectInfoChanged, child->GetObjectId())) {
+                                child->m_is_dir   = is_dir;
+                                child->m_size     = size;
+                                child->m_has_meta = true;
                             }
                         }
                         continue;
@@ -214,9 +231,10 @@ namespace haze {
                         continue;
                     }
                     m_object_database.RegisterObject(child);
-                    child->m_is_dir = is_dir;
-                    child->m_size   = size;
-                    child->m_seen   = true;
+                    child->m_is_dir   = is_dir;
+                    child->m_size     = size;
+                    child->m_seen     = true;
+                    child->m_has_meta = true;
 
                     this->QueueEvent(PtpEventCode_ObjectAdded, child->GetObjectId());
                 }
@@ -258,7 +276,9 @@ namespace haze {
     void PtpResponder::UpdateObjectSize(PtpObject *obj, FsFile *file) {
         s64 size;
         if (R_SUCCEEDED(m_fs.GetFileSize(file, std::addressof(size)))) {
-            obj->m_size = size;
+            obj->m_size     = size;
+            obj->m_is_dir   = false;
+            obj->m_has_meta = true;
         }
     }
 

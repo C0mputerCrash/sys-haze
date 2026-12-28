@@ -34,6 +34,7 @@ namespace haze {
             };
             static constexpr size_t MaxPendingEvents      = 64;
             static constexpr s64    PollIntervalNs        = 1'000'000'000;
+            static constexpr s64    PollIntervalMaxNs     = 5'000'000'000;
             static constexpr size_t MaxDirectoriesPerPoll = 32;
             static constexpr size_t SweepBatchSize        = 32;
 
@@ -43,7 +44,9 @@ namespace haze {
             u32 m_event_urb_id;
             bool m_event_in_flight;
             u64 m_next_poll_tick;
+            s64 m_poll_interval_ns;
             u32 m_poll_cursor;
+            bool m_poll_found_changes;
         private:
             AsyncUsbServer m_usb_server;
             FileSystemProxy m_fs;
@@ -65,7 +68,7 @@ namespace haze {
             CustomPartition m_custom_partitions[MaxCustomPartitions];
             size_t m_custom_partition_count;
         public:
-            constexpr explicit PtpResponder() : m_pending_events(), m_pending_event_head(), m_pending_event_count(), m_event_urb_id(), m_event_in_flight(), m_next_poll_tick(), m_poll_cursor(), m_usb_server(), m_fs(), m_request_header(), m_object_heap(), m_buffers(), m_send_object_id(), m_session_open(), m_object_database(), m_custom_partitions(), m_custom_partition_count(0) { /* ... */ }
+            constexpr explicit PtpResponder() : m_pending_events(), m_pending_event_head(), m_pending_event_count(), m_event_urb_id(), m_event_in_flight(), m_next_poll_tick(), m_poll_interval_ns(PollIntervalNs), m_poll_cursor(), m_poll_found_changes(false), m_usb_server(), m_fs(), m_request_header(), m_object_heap(), m_buffers(), m_send_object_id(), m_session_open(), m_object_database(), m_custom_partitions(), m_custom_partition_count(0) { /* ... */ }
 
             Result Initialize(EventReactor *reactor, PtpObjectHeap *object_heap);
             void Finalize();

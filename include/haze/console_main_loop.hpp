@@ -16,6 +16,7 @@
 #pragma once
 
 #include <haze/event_reactor.hpp>
+#include <haze/power_state_monitor.hpp>
 #include <haze/ptp_object_heap.hpp>
 #include <haze/ptp_responder.hpp>
 #include <atomic>
@@ -35,28 +36,22 @@ namespace haze {
             EventReactor *m_reactor;
             PtpObjectHeap *m_object_heap;
 
-            PadState m_pad;
-
             Thread m_thread;
             UEvent m_event;
             UEvent m_cancel_event;
-
-            u32 m_last_heap_used;
-            u32 m_last_heap_total;
-            bool m_is_applet_mode;
+            bool m_has_thread;
         private:
             static void Run(void *arg) {
                 static_cast<ConsoleMainLoop *>(arg)->Run();
             }
 
             void Run() {
-                /* Sleeps until it is cancelled or asked to close: a module has no console to
-                 * update, so there is no frame tick (it woke the main thread 30 times a second). */
-                Waiter waiters[2] = { waiterForUEvent(std::addressof(m_cancel_event)) };
-                s32 num_waiters = 1;
-                if (s_exit_event != INVALID_HANDLE) {
-                    waiters[num_waiters++] = waiterForHandle(s_exit_event);
-                }
+                /* Sleeps until it is cancelled or asked to close (only spawned when s_exit_event is valid). */
+                Waiter waiters[2] = {
+                    waiterForUEvent(std::addressof(m_cancel_event)),
+                    waiterForHandle(s_exit_event),
+                };
+                s32 num_waiters = 2;
 
                 int idx;
                 while (true) {
@@ -78,7 +73,7 @@ namespace haze {
                 }
             }
         public:
-            explicit ConsoleMainLoop() : m_reactor(), m_pad(), m_thread(), m_event(), m_cancel_event(), m_last_heap_used(), m_last_heap_total(), m_is_applet_mode() { /* ... */ }
+            explicit ConsoleMainLoop() : m_reactor(), m_object_heap(), m_thread(), m_event(), m_cancel_event(), m_has_thread(false) { /* ... */ }
 
             static void SetExitEvent(Handle event) { s_exit_event = event; }
             static bool ExitRequested() { return s_exit_requested.load(std::memory_order_acquire); }
@@ -87,46 +82,51 @@ namespace haze {
                 /* Register event reactor and heap. */
                 m_reactor     = reactor;
                 m_object_heap = object_heap;
+                m_has_thread  = false;
 
-                /* Set cached use amounts to invalid values. */
-                m_last_heap_used  = 0xffffffffu;
-                m_last_heap_total = 0xffffffffu;
+                /* On Switch 1, there is no exit event; avoid wasting a kernel thread and stack. */
+                if (s_exit_event == INVALID_HANDLE) {
+                    R_SUCCEED();
+                }
 
                 /* Initialize events. */
                 ueventCreate(std::addressof(m_event), true);
                 ueventCreate(std::addressof(m_cancel_event), true);
 
-                /* Create the delay thread with higher priority than the main thread (which runs at priority 0x2c). */
+                /* Create the watcher thread with higher priority than the main thread (priority 0x2c). */
                 R_TRY(threadCreate(std::addressof(m_thread), ConsoleMainLoop::Run, this, nullptr, 4_KB, 0x2b, svc::IdealCoreUseProcessValue));
 
                 /* Ensure we close the thread on failure. */
                 ON_RESULT_FAILURE { threadClose(std::addressof(m_thread)); };
 
                 /* Connect ourselves to the event loop. */
-                if (!m_reactor->AddConsumer(this, waiterForUEvent(std::addressof(m_event)))) {
-                    threadClose(std::addressof(m_thread));
-                    R_THROW(haze::ResultRegistrationFailed());
-                }
+                R_UNLESS(m_reactor->AddConsumer(this, waiterForUEvent(std::addressof(m_event))), haze::ResultRegistrationFailed());
 
-                /* Start the delay thread. */
-                R_RETURN(threadStart(std::addressof(m_thread)));
+                /* Start the watcher thread. */
+                R_TRY(threadStart(std::addressof(m_thread)));
+                m_has_thread = true;
+                R_SUCCEED();
             }
 
             void Finalize() {
-                /* Signal the delay thread to shut down. */
+                if (!m_has_thread) {
+                    return;
+                }
+
+                /* Signal the watcher thread to shut down. */
                 ueventSignal(std::addressof(m_cancel_event));
 
-                /* Wait for the delay thread to exit and close it. */
+                /* Wait for the watcher thread to exit and close it. */
                 HAZE_R_ABORT_UNLESS(threadWaitForExit(std::addressof(m_thread)));
-
                 HAZE_R_ABORT_UNLESS(threadClose(std::addressof(m_thread)));
 
-                /* Disconnect from the event loop.*/
+                /* Disconnect from the event loop. */
                 m_reactor->RemoveConsumer(this);
+                m_has_thread = false;
             }
         protected:
             void ProcessEvent() override {
-                /* Asked to close: the PTP responder's loop ends with this result */
+                /* Asked to close: the PTP responder's loop ends with this result. */
                 if (ExitRequested()) {
                     m_reactor->SetResult(haze::ResultStopRequested());
                 }
@@ -144,32 +144,51 @@ namespace haze {
                 }
                 return ExitRequested();
             }
-        private:
-            static bool SuspendAndWaitForFocus() {return true;}
         public:
             static void RunApplication() {
                 /* Declare the object heap, to hold the database for an active session. */
                 PtpObjectHeap ptp_object_heap;
 
-                /* Declare the event reactor, and components which use it. */
+                /* Declare the event reactor, power state monitor, and components which use it. */
                 EventReactor event_reactor;
+                PowerStateMonitor power_monitor;
                 PtpResponder ptp_responder;
                 ConsoleMainLoop console_main_loop;
 
+                power_monitor.Initialize();
+                ON_SCOPE_EXIT { power_monitor.Finalize(); };
+
                 while (!ExitRequested()) {
+                    /* Stay completely idle with usb:ds closed while the Switch is in standby. */
+                    power_monitor.WaitUntilAwake();
+                    if (ExitRequested()) {
+                        break;
+                    }
+
                     /* Clear the event reactor. */
                     event_reactor.SetResult(ResultSuccess());
 
-                    /* Configure the PTP responder and console main loop. A failure (usb:ds in
-                     * use, or not there) leaves nothing set up, and is tried again a second later
-                     * (it used to go on and serve without USB). */
-                    if (R_FAILED(ptp_responder.Initialize(std::addressof(event_reactor), std::addressof(ptp_object_heap)))) {
-                        ptp_responder.Finalize();
+                    /* Attach power state monitor so sleep immediately interrupts usb:ds waits. */
+                    if (!power_monitor.AttachToReactor(std::addressof(event_reactor))) {
                         WaitForExit(RetryDelayNs);
                         continue;
                     }
+
+                    /* Configure the PTP responder and console main loop. A failure (usb:ds in
+                     * use, or not there) leaves nothing set up, and is tried again a second later. */
+                    if (R_FAILED(ptp_responder.Initialize(std::addressof(event_reactor), std::addressof(ptp_object_heap)))) {
+                        ptp_responder.Finalize();
+                        power_monitor.DetachFromReactor();
+                        WaitForExit(RetryDelayNs);
+                        continue;
+                    }
+
+                    power_monitor.SetUsbActive(true);
+
                     if (R_FAILED(console_main_loop.Initialize(std::addressof(event_reactor), std::addressof(ptp_object_heap)))) {
                         ptp_responder.Finalize();
+                        power_monitor.SetUsbActive(false);
+                        power_monitor.DetachFromReactor();
                         WaitForExit(RetryDelayNs);
                         continue;
                     }
@@ -177,14 +196,18 @@ namespace haze {
                     {
                         /* Ensure we maintain a clean state on exit. */
                         ON_SCOPE_EXIT {
-                            /* Finalize the console main loop and PTP responder. */
+                            /* Finalize the console main loop and PTP responder before acknowledging sleep. */
                             console_main_loop.Finalize();
                             ptp_responder.Finalize();
+                            power_monitor.SetUsbActive(false);
+                            power_monitor.DetachFromReactor();
                         };
 
-                        /* Begin processing requests, until the session stops or the module is
-                         * asked to close. */
-                        static_cast<void>(ptp_responder.LoopProcess());
+                        /* Skip serving if sleep arrived right during Initialize(). */
+                        if (!power_monitor.IsSleeping()) {
+                            /* Begin processing requests, until sleep, stop request, or error. */
+                            static_cast<void>(ptp_responder.LoopProcess());
+                        }
                     }
                 }
             }

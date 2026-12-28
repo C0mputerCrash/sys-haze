@@ -16,6 +16,7 @@
 #include <haze.hpp>
 #include <haze/ptp_data_builder.hpp>
 #include <haze/ptp_data_parser.hpp>
+#include <haze/overlapped_file_reader.hpp>
 #include <haze/overlapped_file_writer.hpp>
 #include <haze/ptp_responder_types.hpp>
 
@@ -58,24 +59,23 @@ namespace haze {
         /* Send the header and data size. */
         R_TRY(db.AddDataHeader(m_request_header, size));
 
-        /* Begin reading the file, writing data to the builder as we progress. */
-        s64 size_remaining = size;
-        while (size_remaining > 0) {
-            /* Get the next batch. */
-            u64 bytes_to_read = std::min<s64>(FsBufferSize, size_remaining);
-            u64 bytes_read;
+        /* Overlap SD reads with USB sends for large partial reads. */
+        u32 bytes_sent = 0;
+        {
+            OverlappedFileReader reader(std::addressof(file), m_buffers->file_system_data_buffer, static_cast<s64>(offset), static_cast<u64>(size));
 
-            R_TRY(m_fs.ReadFile(std::addressof(file), offset, m_buffers->file_system_data_buffer, bytes_to_read, FsReadOption_None, std::addressof(bytes_read)));
+            while (bytes_sent < size) {
+                const u8 *chunk = nullptr;
+                u32 chunk_size = 0;
+                R_TRY(reader.AcquireChunk(std::addressof(chunk), std::addressof(chunk_size)));
+                if (chunk_size == 0) {
+                    break;
+                }
 
-            size_remaining -= bytes_read;
-            offset += bytes_read;
-
-            /* Write to output. */
-            R_TRY(db.AddBuffer(m_buffers->file_system_data_buffer, bytes_read));
-
-            /* If we read fewer bytes than the batch size, or have read enough data, we're done. */
-            if (bytes_read < FsBufferSize || size_remaining == 0) {
-                break;
+                const Result send_rc = db.AddBuffer(chunk, chunk_size);
+                reader.ReleaseChunk();
+                R_TRY(send_rc);
+                bytes_sent += chunk_size;
             }
         }
 
@@ -84,7 +84,6 @@ namespace haze {
 
         /* Write the success response, with the number of bytes sent (as Android's MTP server
          * answers GetPartialObject64). */
-        const u32 bytes_sent = static_cast<u32>(size - size_remaining);
         R_RETURN(this->WriteResponse(PtpResponseCode_Ok, bytes_sent));
     }
 
@@ -116,9 +115,9 @@ namespace haze {
         HAZE_LOG("  SendPartialObject to \"%s\": offset %llu, size %u, file is %lld bytes", obj->GetName(),
                  static_cast<unsigned long long>(offset), size, static_cast<long long>(file_size));
 
-        /* Ensure the requested offset and size are within range. */
-        R_UNLESS(offset + size > offset, haze::ResultInvalidArgument());
-        R_UNLESS(static_cast<u64>(file_size) <= offset, haze::ResultInvalidArgument());
+        /* Ensure the requested offset does not wrap or jump past EOF. */
+        R_UNLESS(offset + size >= offset, haze::ResultInvalidArgument());
+        R_UNLESS(offset <= static_cast<u64>(file_size), haze::ResultInvalidArgument());
 
         /* Prepare a data parser for the data we are about to receive. */
         PtpDataParser dp(m_buffers->usb_bulk_read_buffer, std::addressof(m_usb_server));
@@ -196,7 +195,9 @@ namespace haze {
 
         /* Truncate the file. */
         R_TRY(m_fs.SetFileSize(std::addressof(file), size));
-        obj->m_size = size;
+        obj->m_size     = size;
+        obj->m_is_dir   = false;
+        obj->m_has_meta = true;
 
         /* Write the success response. */
         R_RETURN(this->WriteResponse(PtpResponseCode_Ok));

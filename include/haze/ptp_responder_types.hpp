@@ -205,8 +205,12 @@ namespace haze {
         char poll_path_buffer[2 * FS_MAX_PATH + 2];
 
         alignas(4_KB) u8 usb_interrupt_buffer[4_KB];
-        alignas(4_KB) u8 usb_bulk_write_buffer[UsbBulkPacketBufferSize];
-        alignas(4_KB) u8 usb_bulk_read_buffer[UsbBulkPacketBufferSize];
+        /* MTP is strictly half-duplex (read command/data OR write data/response):
+         * sharing the bulk buffer saves 512 KiB of static RAM. */
+        union {
+            alignas(4_KB) u8 usb_bulk_write_buffer[UsbBulkPacketBufferSize];
+            alignas(4_KB) u8 usb_bulk_read_buffer[UsbBulkPacketBufferSize];
+        };
     };
 
 }

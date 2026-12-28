@@ -34,8 +34,10 @@ namespace haze {
         m_buffers = GetBuffers();
 
         /* Fresh USB stack: no event transfer can be outstanding. */
-        m_event_in_flight = false;
-        m_poll_cursor     = 0;
+        m_event_in_flight    = false;
+        m_poll_cursor        = 0;
+        m_poll_interval_ns   = PollIntervalNs;
+        m_poll_found_changes = false;
         this->ClearPendingEvents();
 
         /* Configure fs proxy. */
@@ -302,6 +304,9 @@ namespace haze {
     }
 
     Result PtpResponder::HandleCommandRequest(PtpDataParser &dp) {
+        /* Host is actively talking: reset change-poll backoff back to 1s. */
+        m_poll_interval_ns = PollIntervalNs;
+
         if (mtplog::IsOpen()) {
             /* The command's parameters are still in the receive buffer, after its header. */
             u32 params[5] = {};

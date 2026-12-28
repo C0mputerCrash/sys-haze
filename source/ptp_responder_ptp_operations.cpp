@@ -16,6 +16,7 @@
 #include <haze.hpp>
 #include <haze/ptp_data_builder.hpp>
 #include <haze/ptp_data_parser.hpp>
+#include <haze/overlapped_file_reader.hpp>
 #include <haze/overlapped_file_writer.hpp>
 #include <haze/ptp_responder_types.hpp>
 #include <time.h>
@@ -115,12 +116,17 @@ namespace haze {
         m_session_open = true;
         m_object_database.Initialize(m_object_heap);
         this->ClearPendingEvents();
-        m_poll_cursor    = 0;
-        m_next_poll_tick = armGetSystemTick() + armNsToTicks(PollIntervalNs);
+        m_poll_cursor        = 0;
+        m_poll_interval_ns   = PollIntervalNs;
+        m_poll_found_changes = false;
+        m_next_poll_tick     = armGetSystemTick() + armNsToTicks(PollIntervalNs);
 
         /* Register the SD card storage root. */
         PtpObject *object;
         R_TRY(m_object_database.CreateOrFindObject("", "", PtpGetObjectHandles_RootParent, std::addressof(object)));
+        object->m_is_dir   = true;
+        object->m_size     = 0;
+        object->m_has_meta = true;
         m_object_database.RegisterObject(object, StorageId_SdmcFs);
 
         /* Register each custom partition root.
@@ -136,6 +142,9 @@ namespace haze {
             const auto &part = m_custom_partitions[i];
             PtpObject *root;
             R_TRY(m_object_database.CreateOrFindObject("", part.root_path, PtpGetObjectHandles_RootParent, std::addressof(root)));
+            root->m_is_dir   = true;
+            root->m_size     = 0;
+            root->m_has_meta = true;
             m_object_database.RegisterObject(root, part.storage_id);
         }
 
@@ -302,10 +311,12 @@ namespace haze {
                 R_TRY(m_object_database.CreateOrFindObject(obj->GetName(), entry.name, obj->GetObjectId(), std::addressof(child)));
                 m_object_database.RegisterObject(child);
 
-                /* Remember what the host now knows, so later changes can be detected. */
-                child->m_is_dir = entry.type == FsDirEntryType_Dir;
-                child->m_size   = child->m_is_dir ? 0 : entry.file_size;
-                child->m_seen   = true;
+                /* Remember what the host now knows, so later changes can be detected
+                 * and subsequent GetObjectPropList/GetObjectInfo avoid redundant FS IPC calls. */
+                child->m_is_dir   = entry.type == FsDirEntryType_Dir;
+                child->m_size     = child->m_is_dir ? 0 : entry.file_size;
+                child->m_seen     = true;
+                child->m_has_meta = true;
 
                 R_TRY(db.Add(child->GetObjectId()));
             }
@@ -357,20 +368,24 @@ namespace haze {
             /* Regular file or directory. Determine which storage it belongs to. */
             object_info.storage_id = static_cast<StorageId>(this->GetStorageForObject(object_id));
 
-            /* Figure out what type of object this is. */
+            /* Use cached type & size populated by GetObjectHandles/PollDirectory when available
+             * to avoid 3 redundant SD card IPC calls per file while browsing in Explorer. */
             FsDirEntryType entry_type;
-            R_TRY(m_fs.GetEntryType(obj->GetName(), std::addressof(entry_type)));
-
-            /* Get the size, if we are requesting info about a file. */
             s64 size = 0;
-            if (entry_type == FsDirEntryType_File) {
-                FsFile file;
-                R_TRY(m_fs.OpenFile(obj->GetName(), FsOpenMode_Read, std::addressof(file)));
-
-                /* Ensure we maintain a clean state on exit. */
-                ON_SCOPE_EXIT { m_fs.CloseFile(std::addressof(file)); };
-
-                R_TRY(m_fs.GetFileSize(std::addressof(file), std::addressof(size)));
+            if (obj->m_has_meta) {
+                entry_type = obj->m_is_dir ? FsDirEntryType_Dir : FsDirEntryType_File;
+                size       = obj->m_size;
+            } else {
+                R_TRY(m_fs.GetEntryType(obj->GetName(), std::addressof(entry_type)));
+                if (entry_type == FsDirEntryType_File) {
+                    FsFile file;
+                    R_TRY(m_fs.OpenFile(obj->GetName(), FsOpenMode_Read, std::addressof(file)));
+                    ON_SCOPE_EXIT { m_fs.CloseFile(std::addressof(file)); };
+                    R_TRY(m_fs.GetFileSize(std::addressof(file), std::addressof(size)));
+                }
+                obj->m_is_dir   = (entry_type == FsDirEntryType_Dir);
+                obj->m_size     = size;
+                obj->m_has_meta = true;
             }
 
             object_info.filename               = std::strrchr(obj->GetName(), '/') + 1;
@@ -445,21 +460,21 @@ namespace haze {
         /* Send the header and file size. */
         R_TRY(db.AddDataHeader(m_request_header, size));
 
-        /* Begin reading the file, writing data to the builder as we progress. */
-        s64 offset = 0;
-        while (true) {
-            /* Get the next batch. */
-            u64 bytes_read;
-            R_TRY(m_fs.ReadFile(std::addressof(file), offset, m_buffers->file_system_data_buffer, FsBufferSize, FsReadOption_None, std::addressof(bytes_read)));
+        /* Overlap SD card reads with USB sends using the idle heap slots (0 extra RAM). */
+        {
+            OverlappedFileReader reader(std::addressof(file), m_buffers->file_system_data_buffer, 0, static_cast<u64>(size));
 
-            offset += bytes_read;
+            while (true) {
+                const u8 *chunk = nullptr;
+                u32 chunk_size = 0;
+                R_TRY(reader.AcquireChunk(std::addressof(chunk), std::addressof(chunk_size)));
+                if (chunk_size == 0) {
+                    break;
+                }
 
-            /* Write to output. */
-            R_TRY(db.AddBuffer(m_buffers->file_system_data_buffer, bytes_read));
-
-            /* If we read fewer bytes than the batch size, we're done. */
-            if (bytes_read < FsBufferSize) {
-                break;
+                const Result send_rc = db.AddBuffer(chunk, chunk_size);
+                reader.ReleaseChunk();
+                R_TRY(send_rc);
             }
         }
 
@@ -539,8 +554,9 @@ namespace haze {
         new_object_info.object_id = obj->GetObjectId();
 
         /* Create the object on the filesystem. */
-        obj->m_is_dir = info.object_format == PtpObjectFormatCode_Association;
-        obj->m_size   = 0;
+        obj->m_is_dir   = info.object_format == PtpObjectFormatCode_Association;
+        obj->m_size     = 0;
+        obj->m_has_meta = true;
         if (info.object_format == PtpObjectFormatCode_Association) {
             R_TRY(m_fs.CreateDirectory(obj->GetName()));
             m_send_object_id = 0;
@@ -632,7 +648,9 @@ namespace haze {
 
         /* Truncate the file to the received size. */
         R_TRY(m_fs.SetFileSize(std::addressof(file), offset));
-        obj->m_size = offset;
+        obj->m_size     = offset;
+        obj->m_is_dir   = false;
+        obj->m_has_meta = true;
 
         /* Write the success response. */
         R_RETURN(this->WriteResponse(PtpResponseCode_Ok));

@@ -129,30 +129,37 @@ namespace haze {
         auto * const obj = m_object_database.GetObjectById(object_id);
         R_UNLESS(obj != nullptr, haze::ResultInvalidObjectId());
 
-        /* Define helper for getting the object type. */
-        const auto GetObjectType = [&] (FsDirEntryType *out_entry_type) {
-            R_RETURN(m_fs.GetEntryType(obj->GetName(), out_entry_type));
+        /* Populate type and size once from cache (or FS fallback) instead of 4+ IPC calls per file. */
+        const auto EnsureObjectMeta = [&] () -> Result {
+            R_SUCCEED_IF(obj->m_has_meta);
+
+            FsDirEntryType entry_type;
+            R_TRY(m_fs.GetEntryType(obj->GetName(), std::addressof(entry_type)));
+
+            s64 size = 0;
+            if (entry_type == FsDirEntryType_File) {
+                FsFile file;
+                R_TRY(m_fs.OpenFile(obj->GetName(), FsOpenMode_Read, std::addressof(file)));
+                ON_SCOPE_EXIT { m_fs.CloseFile(std::addressof(file)); };
+                R_TRY(m_fs.GetFileSize(std::addressof(file), std::addressof(size)));
+            }
+
+            obj->m_is_dir   = (entry_type == FsDirEntryType_Dir);
+            obj->m_size     = size;
+            obj->m_has_meta = true;
+            R_SUCCEED();
         };
 
-        /* Define helper for getting the object size. */
-        const auto GetObjectSize = [&] (s64 *out_size) {
-            *out_size = 0;
+        const auto GetObjectType = [&] (FsDirEntryType *out_entry_type) -> Result {
+            R_TRY(EnsureObjectMeta());
+            *out_entry_type = obj->m_is_dir ? FsDirEntryType_Dir : FsDirEntryType_File;
+            R_SUCCEED();
+        };
 
-            /* Check if this is a directory. */
-            FsDirEntryType entry_type;
-            R_TRY(GetObjectType(std::addressof(entry_type)));
-
-            /* If it is, we're done. */
-            R_SUCCEED_IF(entry_type == FsDirEntryType_Dir);
-
-            /* Otherwise, open as a file. */
-            FsFile file;
-            R_TRY(m_fs.OpenFile(obj->GetName(), FsOpenMode_Read, std::addressof(file)));
-
-            /* Ensure we maintain a clean state on exit. */
-            ON_SCOPE_EXIT { m_fs.CloseFile(std::addressof(file)); };
-
-            R_RETURN(m_fs.GetFileSize(std::addressof(file), out_size));
+        const auto GetObjectSize = [&] (s64 *out_size) -> Result {
+            R_TRY(EnsureObjectMeta());
+            *out_size = obj->m_is_dir ? 0 : obj->m_size;
+            R_SUCCEED();
         };
 
         /* Begin writing the requested object property. */
@@ -250,30 +257,37 @@ namespace haze {
         auto * const obj = m_object_database.GetObjectById(object_id);
         R_UNLESS(obj != nullptr, haze::ResultInvalidObjectId());
 
-        /* Define helper for getting the object type. */
-        const auto GetObjectType = [&] (FsDirEntryType *out_entry_type) {
-            R_RETURN(m_fs.GetEntryType(obj->GetName(), out_entry_type));
+        /* Populate type and size once from cache (or FS fallback) instead of 4+ IPC calls per file. */
+        const auto EnsureObjectMeta = [&] () -> Result {
+            R_SUCCEED_IF(obj->m_has_meta);
+
+            FsDirEntryType entry_type;
+            R_TRY(m_fs.GetEntryType(obj->GetName(), std::addressof(entry_type)));
+
+            s64 size = 0;
+            if (entry_type == FsDirEntryType_File) {
+                FsFile file;
+                R_TRY(m_fs.OpenFile(obj->GetName(), FsOpenMode_Read, std::addressof(file)));
+                ON_SCOPE_EXIT { m_fs.CloseFile(std::addressof(file)); };
+                R_TRY(m_fs.GetFileSize(std::addressof(file), std::addressof(size)));
+            }
+
+            obj->m_is_dir   = (entry_type == FsDirEntryType_Dir);
+            obj->m_size     = size;
+            obj->m_has_meta = true;
+            R_SUCCEED();
         };
 
-        /* Define helper for getting the object size. */
-        const auto GetObjectSize = [&] (s64 *out_size) {
-            *out_size = 0;
+        const auto GetObjectType = [&] (FsDirEntryType *out_entry_type) -> Result {
+            R_TRY(EnsureObjectMeta());
+            *out_entry_type = obj->m_is_dir ? FsDirEntryType_Dir : FsDirEntryType_File;
+            R_SUCCEED();
+        };
 
-            /* Check if this is a directory. */
-            FsDirEntryType entry_type;
-            R_TRY(GetObjectType(std::addressof(entry_type)));
-
-            /* If it is, we're done. */
-            R_SUCCEED_IF(entry_type == FsDirEntryType_Dir);
-
-            /* Otherwise, open as a file. */
-            FsFile file;
-            R_TRY(m_fs.OpenFile(obj->GetName(), FsOpenMode_Read, std::addressof(file)));
-
-            /* Ensure we maintain a clean state on exit. */
-            ON_SCOPE_EXIT { m_fs.CloseFile(std::addressof(file)); };
-
-            R_RETURN(m_fs.GetFileSize(std::addressof(file), out_size));
+        const auto GetObjectSize = [&] (s64 *out_size) -> Result {
+            R_TRY(EnsureObjectMeta());
+            *out_size = obj->m_is_dir ? 0 : obj->m_size;
+            R_SUCCEED();
         };
 
         /* Define helper for determining if the property should be included. */
@@ -459,9 +473,10 @@ namespace haze {
         }
 
         /* Carry over change-tracking state. */
-        newobj->m_is_dir  = obj->m_is_dir;
-        newobj->m_size    = obj->m_size;
-        newobj->m_visited = obj->m_visited;
+        newobj->m_is_dir   = obj->m_is_dir;
+        newobj->m_size     = obj->m_size;
+        newobj->m_visited  = obj->m_visited;
+        newobj->m_has_meta = obj->m_has_meta;
 
         /* Unregister and free the old object. */
         m_object_database.DeleteObject(obj);

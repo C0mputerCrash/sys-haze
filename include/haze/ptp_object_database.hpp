@@ -31,6 +31,7 @@ namespace haze {
             bool m_is_dir;    /* Last known entry type. */
             bool m_visited;   /* The host has enumerated this directory, so it is watched for changes. */
             bool m_seen;      /* Scratch mark used while diffing a watched directory. */
+            bool m_has_meta;  /* True when m_is_dir and m_size have been populated from FS. */
             char m_name[];
         public:
             const char *GetName()  const { return m_name; }
