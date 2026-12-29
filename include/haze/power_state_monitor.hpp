@@ -17,134 +17,85 @@
 
 #include <haze/common.hpp>
 #include <haze/event_reactor.hpp>
-#include <atomic>
 
 namespace haze {
 
 #if !defined(__SWITCH2__)
-    /* Listens to Horizon OS psc:m power state transitions so usb:ds is cleanly torn down
-     * before entering sleep and stays disabled during background standby dark-wakes
-     * (preventing repeated USB connect/disconnect chimes on the host PC while asleep). */
+    /* Passively monitors Horizon OS LCD backlight state via read-only lbl IPC so usb:ds
+     * is torn down while the console is in standby (or docked on TV) and stays disabled
+     * during background standby dark-wakes — preventing repeated USB connect/disconnect
+     * chimes on the host PC while asleep.
+     *
+     * Intentionally avoids registering a blocking psc:m PscPmModule, so spsm/omm sleep
+     * transitions can never time out or crash (2165-1001), even when sys-haze is stopped
+     * dynamically via ovl-sysmodules. */
     class PowerStateMonitor final : public EventConsumer {
         private:
-            static constexpr PscPmModuleId ModuleId = static_cast<PscPmModuleId>(0x123);
-            static constexpr u64 SleepAckTimeoutNs  = 1'500'000'000ULL;
-            static constexpr u64 WakeDebounceNs     =   300'000'000ULL;
-            static constexpr size_t ThreadStackSize = 4_KB;
+            static constexpr u64 PollAwakeNs        = 250'000'000ULL;
+            static constexpr u64 PollSleepNs        = 500'000'000ULL;
+            static constexpr u64 WakeDebounceNs     = 300'000'000ULL;
+            static constexpr size_t ThreadStackSize = 8_KB;
         private:
-            PscPmModule m_pm_module;
             Thread m_thread;
             UEvent m_cancel_event;
             UEvent m_sleep_event;
 
             Mutex m_mutex;
             CondVar m_wake_cond;
-            CondVar m_usb_stopped_cond;
 
             EventReactor *m_reactor;
             bool m_initialized;
-            bool m_pscm_initialized;
+            bool m_lbl_initialized;
             bool m_attached;
             bool m_sleeping;
-            bool m_usb_active;
         private:
+            static bool QueryScreenOff() {
+                LblBacklightSwitchStatus status = LblBacklightSwitchStatus_Enabled;
+                if (R_FAILED(lblGetBacklightSwitchStatus(std::addressof(status)))) {
+                    return false;
+                }
+                return status == LblBacklightSwitchStatus_Disabled ||
+                       status == LblBacklightSwitchStatus_Disabling;
+            }
+
             static void ThreadEntry(void *arg) {
                 static_cast<PowerStateMonitor *>(arg)->MonitorLoop();
             }
 
             void MonitorLoop() {
-                Waiter waiters[2] = {
-                    waiterForUEvent(std::addressof(m_cancel_event)),
-                    waiterForEvent(std::addressof(m_pm_module.event)),
-                };
+                Waiter cancel_waiter = waiterForUEvent(std::addressof(m_cancel_event));
 
                 while (true) {
-                    s32 idx = 0;
-                    if (R_FAILED(waitObjects(std::addressof(idx), waiters, 2, UINT64_MAX))) {
-                        continue;
-                    }
-
-                    /* Cancel requested. */
-                    if (idx == 0) {
+                    const u64 poll_ns = this->IsSleeping() ? PollSleepNs : PollAwakeNs;
+                    const Result wait_rc = waitSingle(cancel_waiter, poll_ns);
+                    if (R_SUCCEEDED(wait_rc)) {
+                        /* Cancel requested. */
                         break;
                     }
 
-                    /* Power state transition request from Horizon OS. */
-                    PscPmState state;
-                    u32 flags = 0;
-                    if (R_FAILED(pscPmModuleGetRequest(std::addressof(m_pm_module), std::addressof(state), std::addressof(flags)))) {
-                        continue;
+                    const bool screen_off = QueryScreenOff();
+
+                    mutexLock(std::addressof(m_mutex));
+                    if (screen_off && !m_sleeping) {
+                        m_sleeping = true;
+                        ueventSignal(std::addressof(m_sleep_event));
+                        condvarWakeAll(std::addressof(m_wake_cond));
+                    } else if (!screen_off && m_sleeping) {
+                        m_sleeping = false;
+                        condvarWakeAll(std::addressof(m_wake_cond));
                     }
-
-                    switch (state) {
-                        case PscPmState_ReadySleep:
-                        case PscPmState_ReadySleepCritical:
-                        case PscPmState_ReadyShutdown:
-                            {
-                                HAZE_LOG("psc:m sleep/shutdown state %u (flags 0x%x): stopping USB", static_cast<u32>(state), flags);
-                                mtplog::Flush();
-
-                                mutexLock(std::addressof(m_mutex));
-                                m_sleeping = true;
-                                condvarWakeAll(std::addressof(m_wake_cond));
-
-                                if (m_usb_active) {
-                                    /* Interrupt EventReactor so main loop tears down usb:ds before USB sleeps. */
-                                    ueventSignal(std::addressof(m_sleep_event));
-
-                                    const u64 deadline = armGetSystemTick() + armNsToTicks(SleepAckTimeoutNs);
-                                    while (m_usb_active) {
-                                        const u64 now = armGetSystemTick();
-                                        if (now >= deadline) {
-                                            break;
-                                        }
-                                        condvarWaitTimeout(std::addressof(m_usb_stopped_cond), std::addressof(m_mutex), armTicksToNs(deadline - now));
-                                    }
-                                }
-                                mutexUnlock(std::addressof(m_mutex));
-
-                                /* Always acknowledge promptly so Horizon OS never stalls sleep. */
-                                pscPmModuleAcknowledge(std::addressof(m_pm_module), state);
-                            }
-                            break;
-
-                        case PscPmState_Awake:
-                            {
-                                /* Acknowledge first, then wake main loop to re-enable usb:ds. */
-                                pscPmModuleAcknowledge(std::addressof(m_pm_module), state);
-
-                                HAZE_LOG("psc:m awake state (flags 0x%x): enabling USB", flags);
-                                mtplog::Flush();
-
-                                mutexLock(std::addressof(m_mutex));
-                                m_sleeping = false;
-                                condvarWakeAll(std::addressof(m_wake_cond));
-                                mutexUnlock(std::addressof(m_mutex));
-                            }
-                            break;
-
-                        case PscPmState_ReadyAwaken:
-                        case PscPmState_ReadyAwakenCritical:
-                        default:
-                            {
-                                /* Do not re-enable USB on dark-wakes / intermediate awaken states;
-                                 * wait for full PscPmState_Awake (works in both handheld and docked mode). */
-                                pscPmModuleAcknowledge(std::addressof(m_pm_module), state);
-                            }
-                            break;
-                    }
+                    mutexUnlock(std::addressof(m_mutex));
                 }
             }
         public:
             explicit PowerStateMonitor()
-                : m_pm_module(), m_thread(), m_cancel_event(), m_sleep_event(),
-                  m_mutex(), m_wake_cond(), m_usb_stopped_cond(),
-                  m_reactor(nullptr), m_initialized(false), m_pscm_initialized(false),
-                  m_attached(false), m_sleeping(false), m_usb_active(false)
+                : m_thread(), m_cancel_event(), m_sleep_event(),
+                  m_mutex(), m_wake_cond(),
+                  m_reactor(nullptr), m_initialized(false), m_lbl_initialized(false),
+                  m_attached(false), m_sleeping(false)
             {
                 mutexInit(std::addressof(m_mutex));
                 condvarInit(std::addressof(m_wake_cond));
-                condvarInit(std::addressof(m_usb_stopped_cond));
                 ueventCreate(std::addressof(m_cancel_event), true);
                 ueventCreate(std::addressof(m_sleep_event), true);
             }
@@ -156,44 +107,31 @@ namespace haze {
             PowerStateMonitor(const PowerStateMonitor &) = delete;
             PowerStateMonitor &operator=(const PowerStateMonitor &) = delete;
 
-            /* Best-effort initialization: degrades gracefully if psc:m is unavailable. */
+            /* Best-effort initialization: degrades gracefully if lbl is unavailable. */
             void Initialize() {
                 if (m_initialized) {
                     return;
                 }
 
-                if (R_FAILED(pscmInitialize())) {
+                if (R_FAILED(lblInitialize())) {
                     return;
                 }
-                m_pscm_initialized = true;
+                m_lbl_initialized = true;
 
-                /* Declare dependencies on USB and FS so we tear down usb:ds BEFORE USB sleeps,
-                 * and wake up AFTER USB and FS are ready again. */
-                static constexpr u32 Dependencies[] = {
-                    PscPmModuleId_Usb,
-                    PscPmModuleId_Fs,
-                };
+                m_sleeping = QueryScreenOff();
 
-                if (R_FAILED(pscmGetPmModule(std::addressof(m_pm_module), ModuleId, Dependencies, util::size(Dependencies), true))) {
-                    pscmExit();
-                    m_pscm_initialized = false;
-                    return;
-                }
-
-                if (R_FAILED(threadCreate(std::addressof(m_thread), ThreadEntry, this, nullptr, ThreadStackSize, 0x2b, svc::IdealCoreUseProcessValue))) {
-                    pscPmModuleFinalize(std::addressof(m_pm_module));
-                    pscPmModuleClose(std::addressof(m_pm_module));
-                    pscmExit();
-                    m_pscm_initialized = false;
+                if (R_FAILED(threadCreate(std::addressof(m_thread), ThreadEntry, this, nullptr, ThreadStackSize, 0x2c, svc::IdealCoreUseProcessValue))) {
+                    lblExit();
+                    m_lbl_initialized = false;
+                    m_sleeping = false;
                     return;
                 }
 
                 if (R_FAILED(threadStart(std::addressof(m_thread)))) {
                     threadClose(std::addressof(m_thread));
-                    pscPmModuleFinalize(std::addressof(m_pm_module));
-                    pscPmModuleClose(std::addressof(m_pm_module));
-                    pscmExit();
-                    m_pscm_initialized = false;
+                    lblExit();
+                    m_lbl_initialized = false;
+                    m_sleeping = false;
                     return;
                 }
 
@@ -205,15 +143,12 @@ namespace haze {
                     ueventSignal(std::addressof(m_cancel_event));
                     threadWaitForExit(std::addressof(m_thread));
                     threadClose(std::addressof(m_thread));
-
-                    pscPmModuleFinalize(std::addressof(m_pm_module));
-                    pscPmModuleClose(std::addressof(m_pm_module));
                     m_initialized = false;
                 }
 
-                if (m_pscm_initialized) {
-                    pscmExit();
-                    m_pscm_initialized = false;
+                if (m_lbl_initialized) {
+                    lblExit();
+                    m_lbl_initialized = false;
                 }
             }
 
@@ -241,17 +176,10 @@ namespace haze {
                 return sleeping;
             }
 
-            void SetUsbActive(bool active) {
-                mutexLock(std::addressof(m_mutex));
-                m_usb_active = active;
-                if (!active) {
-                    condvarWakeAll(std::addressof(m_usb_stopped_cond));
-                }
-                mutexUnlock(std::addressof(m_mutex));
-            }
+            void SetUsbActive(bool) {}
 
-            /* Blocks with 0% CPU while the console is asleep, plus a short wake debounce so
-             * transient standby wakeups never re-enumerate USB. */
+            /* Blocks with 0% CPU while the screen is off, plus a short wake debounce so
+             * transient wakeups never re-enumerate USB. */
             void WaitUntilAwake() {
                 if (!m_initialized) {
                     return;
@@ -261,7 +189,7 @@ namespace haze {
                 while (m_sleeping) {
                     condvarWait(std::addressof(m_wake_cond), std::addressof(m_mutex));
                     if (!m_sleeping) {
-                        /* Confirm the system stays awake for WakeDebounceNs before re-enabling USB. */
+                        /* Confirm the screen stays on for WakeDebounceNs before re-enabling USB. */
                         condvarWaitTimeout(std::addressof(m_wake_cond), std::addressof(m_mutex), WakeDebounceNs);
                     }
                 }
